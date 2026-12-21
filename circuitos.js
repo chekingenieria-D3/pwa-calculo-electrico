@@ -86,10 +86,12 @@
   function ir(v) {
     document.body.dataset.vista = v;
     $('vCalc').hidden = v !== 'calc'; $('vTab').hidden = v !== 'tab'; $('vCuadro').hidden = v !== 'cuadro'; $('vUnif').hidden = v !== 'unif';
+    if ($('vBim')) $('vBim').hidden = v !== 'bim';
     document.querySelectorAll('#tabs button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.v === v ? 'true' : 'false'));
     if (v === 'tab') pintarTab();
     if (v === 'cuadro') pintarCuadro();
     if (v === 'unif' && window.Unifilar) Unifilar.pintar();
+    if (v === 'bim' && window.BimRevit) BimRevit.pintar();
     window.scrollTo(0, 0);
   }
   function refrescar() { pintarSelTab(); pintarTab(); pintarCuadro(); aplicarTablero(); if (window.Unifilar && !$('vUnif').hidden) Unifilar.pintar(); if (window.render) render(); }

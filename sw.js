@@ -1,9 +1,9 @@
 // Service worker: guarda la app para usarla sin conexión.
 // Al publicar cambios, sube el número de versión para forzar la actualización.
-const VERSION = 'calc-nom-v14';
+const VERSION = 'calc-nom-v15';
 const SUPABASE_CDN = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js';
 const ARCHIVOS = [
-  './', './index.html', './admin.html', './config.js', './license.js', './circuitos.js', './unifilar.js',
+  './', './index.html', './admin.html', './config.js', './license.js', './circuitos.js', './unifilar.js', './bim.js',
   './manifest.webmanifest', './logo.png', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png', './icons/favicon-32.png', SUPABASE_CDN
 ];
 

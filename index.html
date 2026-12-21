@@ -140,6 +140,15 @@ table.cuadro{border-collapse:collapse;font-size:.76rem;font-variant-numeric:tabu
 .uf-wrap{overflow:auto;background:#fff;border:1px solid var(--line);border-radius:8px;margin:10px 0;max-height:75vh;touch-action:pan-x pan-y pinch-zoom;-webkit-overflow-scrolling:touch}
 #uArea{min-width:100%;transform-origin:0 0}
 .cuadro tfoot td{font-weight:700;background:var(--bg)}
+.badge{display:inline-block;padding:2px 7px;border-radius:999px;font-size:.72rem;font-weight:700;white-space:nowrap}
+.badge.ok{background:rgba(23,116,74,.14);color:var(--ok)}
+.badge.warn{background:rgba(151,80,10,.14);color:var(--warn)}
+.badge.bad{background:rgba(179,38,30,.14);color:var(--bad)}
+.badge.muted{background:rgba(81,102,111,.14);color:var(--muted)}
+.bim-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:10px 0}
+.bim-stat{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.bim-stat span{display:block;font-size:.75rem;color:var(--muted)}
+.bim-stat b{font-size:1.05rem;font-variant-numeric:tabular-nums}
 table.kv{border-collapse:collapse;width:100%;font-size:.84rem;margin:8px 0}
 .kv td{border:1px solid var(--line);padding:4px 7px}
 .kv td:nth-child(odd){color:var(--muted);width:22%}
@@ -175,6 +184,7 @@ dialog form label{margin-bottom:8px}
     <button type="button" data-v="tab" aria-pressed="false">Tableros</button>
     <button type="button" data-v="cuadro" aria-pressed="false">Cuadro</button>
     <button type="button" data-v="unif" aria-pressed="false">Unifilar</button>
+    <button type="button" data-v="bim" aria-pressed="false">Revit (JSON)</button>
   </nav>
 
   <div id="vCalc">
@@ -301,6 +311,7 @@ dialog form label{margin-bottom:8px}
   <div id="vTab" hidden></div>
   <div id="vCuadro" hidden></div>
   <div id="vUnif" hidden></div>
+  <div id="vBim" hidden></div>
 </main>
 
 <div class="bar-bottom" id="bottombar" aria-live="polite" hidden><div id="bar"></div></div>
@@ -392,6 +403,7 @@ dialog form label{margin-bottom:8px}
 <script src="license.js"></script>
 <script src="circuitos.js"></script>
 <script src="unifilar.js"></script>
+<script src="bim.js"></script>
 <script>
 // ==CORE==
 const SZ=['14','12','10','8','6','4','2','1/0','2/0','3/0','4/0','250','300','350','400','500','600','700','750'];
