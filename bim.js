@@ -10,7 +10,41 @@
 
   let bimData = null;      // JSON crudo importado de export_termovolt.json
   let bimRows = [];        // Filas procesadas para vista previa y exportación
+  let bimSharedConduits = []; // Auditoría combinada de conduits compartidos (>= 2 circuitos)
   let bimFileName = '';    // Nombre del archivo importado
+
+  // NOM-001-SEDE-2012 Cap. 10 Tabla 5 (mm² conductor aislado) y Tabla 4 (área interna conduit mm²)
+  const TABLA5_AREA = {
+    '14': 8.97, '12': 11.7, '10': 15.7, '8': 28.2, '6': 46.8, '4': 62.8, '3': 73.2, '2': 86, '1': 123,
+    '1/0': 143, '2/0': 169, '3/0': 201, '4/0': 240, '250': 297, '300': 341, '350': 384, '400': 427,
+    '500': 510, '600': 628, '700': 710, '750': 752, '800': 792, '900': 875, '1000': 954
+  };
+  const TABLA4_TUBOS = [
+    [16, 249], [21, 419], [27, 697], [35, 1140], [41, 1500], [53, 2350],
+    [63, 3515], [78, 5281], [91, 6896], [103, 8858], [129, 14314], [155, 20333]
+  ];
+  const SZ_ORDEN = ['14', '12', '10', '8', '6', '4', '2', '1/0', '2/0', '3/0', '4/0', '250', '300', '350', '400', '500', '600', '700', '750'];
+  const IDX_SZ = Object.fromEntries(SZ_ORDEN.map((s, i) => [s, i]));
+  // NOM-001-SEDE-2012 Tabla 310-15(b)(16): [60 °C, 75 °C, 90 °C]
+  const TABLA_AMP = {
+    Cu: {
+      '14': [15, 20, 25], '12': [20, 25, 30], '10': [30, 35, 40], '8': [40, 50, 55], '6': [55, 65, 75], '4': [70, 85, 95], '2': [95, 115, 130],
+      '1/0': [125, 150, 170], '2/0': [145, 175, 195], '3/0': [165, 200, 225], '4/0': [195, 230, 260], '250': [215, 255, 290],
+      '300': [240, 285, 320], '350': [260, 310, 350], '400': [280, 335, 380], '500': [320, 380, 430], '600': [350, 420, 475],
+      '700': [385, 460, 520], '750': [400, 475, 535]
+    },
+    Al: {
+      '6': [40, 50, 60], '4': [55, 65, 75], '2': [75, 90, 100],
+      '1/0': [100, 120, 135], '2/0': [115, 135, 150], '3/0': [130, 155, 175], '4/0': [150, 180, 205], '250': [170, 205, 230],
+      '300': [195, 230, 260], '350': [210, 250, 280], '400': [225, 270, 305], '500': [260, 310, 350], '600': [285, 340, 385],
+      '700': [315, 375, 425], '750': [320, 385, 435]
+    }
+  };
+  const LIM_CU_240 = { '14': 15, '12': 20, '10': 30 };
+  // NOM-001-SEDE-2012 Tabla 310-15(b)(3)(a)
+  const factorAgrupamiento = (n) => (
+    n <= 3 ? 1.00 : n <= 6 ? 0.80 : n <= 9 ? 0.70 : n <= 20 ? 0.50 : n <= 30 ? 0.45 : n <= 40 ? 0.40 : 0.35
+  );
 
   const cfg = {
     matF: 'Cu',
@@ -157,8 +191,196 @@
     };
   }
 
+  function contarConductoresCircuito(row) {
+    const r = row && row.res;
+    if (!r || r.error) return null;
+    const nPar = r.nPar || 1;
+    const nFas = (r.S && r.S.fases ? r.S.fases : 1) * nPar;
+    const nNeu = (r.neu ? 1 : 0) * nPar;
+    const nG = nPar;
+    return {
+      nFas,
+      nNeu,
+      nG,
+      portadores: nFas + nNeu,
+      conductores: nFas + nNeu + nG
+    };
+  }
+
+  function evaluarCalibreConAgrupamiento(row, faAgrup) {
+    const r = row.res;
+    const p = row.params;
+    const mat = p.matF || cfg.matF;
+    const aisl = p.aisl != null ? p.aisl : cfg.aisl;
+    const ft = Number(r.ft) || 1;
+    const nPar = r.nPar || 1;
+    const ampMap = TABLA_AMP[mat] || TABLA_AMP.Cu;
+    const sOrig = r.sF;
+    const reqAmp = Math.max(Number(r.Idis) || 0, Number(r.itm) || 0);
+
+    const cumple = (s) => {
+      const fila = ampMap[s];
+      if (!fila) return false;
+      const cap = fila[aisl] * ft * faAgrup * nPar;
+      const limCu = (mat === 'Cu' && nPar === 1) ? LIM_CU_240[s] : undefined;
+      return cap + 1e-6 >= reqAmp && (limCu === undefined || (Number(r.itm) || 0) <= limCu);
+    };
+
+    if (cumple(sOrig)) {
+      return { sFinal: sOrig, aumentado: false, sinSolucion: false };
+    }
+
+    const startIdx = IDX_SZ[sOrig] != null ? IDX_SZ[sOrig] + 1 : 0;
+    for (let i = startIdx; i < SZ_ORDEN.length; i++) {
+      const cand = SZ_ORDEN[i];
+      if (cumple(cand)) {
+        return { sFinal: cand, aumentado: true, sinSolucion: false };
+      }
+    }
+    return { sFinal: sOrig, aumentado: true, sinSolucion: true };
+  }
+
+  function calcularConduitsCompartidos(rows) {
+    const grupos = new Map();
+    rows.forEach((row) => {
+      const c = row.circuito;
+      const ids = Array.isArray(c.conduits_ids) ? c.conduits_ids : [];
+      const vistos = new Set();
+      ids.forEach((rawId) => {
+        const cid = Number(rawId);
+        if (!Number.isFinite(cid)) return;
+        if (vistos.has(cid)) return;
+        vistos.add(cid);
+        if (!grupos.has(cid)) {
+          grupos.set(cid, { conduit_id: cid, rows: [], diamActual: 0 });
+        }
+        const g = grupos.get(cid);
+        g.rows.push(row);
+        const dAct = Number(c.diametro_actual_mm) || 0;
+        if (dAct > g.diamActual) g.diamActual = dAct;
+      });
+    });
+
+    const compartidos = [];
+    grupos.forEach((g) => {
+      if (g.rows.length < 2) return;
+
+      let portadoresTotal = 0;
+      let totalCond = 0;
+      let tieneError = false;
+      const circuitosLabels = [];
+      const conteos = [];
+
+      g.rows.forEach((row) => {
+        const c = row.circuito;
+        circuitosLabels.push(c.clave || c.numero_circuito || String(c.circuito_id || '—'));
+        const cnt = contarConductoresCircuito(row);
+        conteos.push(cnt);
+        if (!cnt) {
+          tieneError = true;
+        } else {
+          portadoresTotal += cnt.portadores;
+          totalCond += cnt.conductores;
+        }
+      });
+
+      const faAgrup = factorAgrupamiento(portadoresTotal);
+      let areaTotal = 0;
+      let requiereAjuste = false;
+      let sinSolucionAmp = false;
+      const ajustes = [];
+
+      g.rows.forEach((row, idx) => {
+        const cnt = conteos[idx];
+        if (!cnt) return;
+        const r = row.res;
+        const ev = evaluarCalibreConAgrupamiento(row, faAgrup);
+        if (ev.aumentado) {
+          requiereAjuste = true;
+          const label = circuitosLabels[idx];
+          if (ev.sinSolucion) {
+            sinSolucionAmp = true;
+            ajustes.push(`${label}: ${r.sF} AWG excede 750 kcmil`);
+          } else {
+            ajustes.push(`${label}: ${r.sF} → ${ev.sFinal} ${IDX_SZ[ev.sFinal] >= IDX_SZ['250'] ? 'kcmil' : 'AWG'}`);
+          }
+        }
+        const sNeuFinal = r.neu
+          ? (ev.aumentado && (IDX_SZ[ev.sFinal] || 0) > (IDX_SZ[r.neu.size] || 0) ? ev.sFinal : r.neu.size)
+          : null;
+        const aF = TABLA5_AREA[ev.sFinal] || 0;
+        const aN = sNeuFinal ? (TABLA5_AREA[sNeuFinal] || 0) : 0;
+        const aG = TABLA5_AREA[r.gSize] || 0;
+        areaTotal += cnt.nFas * aF + cnt.nNeu * aN + cnt.nG * aG;
+      });
+
+      const areaRedondeada = Number(areaTotal.toFixed(2));
+      const areaReq = areaTotal / 0.40; // Tabla 4 al 40% de llenado máximo para >2 conductores
+      const tubo = TABLA4_TUBOS.find((t) => t[1] >= areaReq) || null;
+      const diamSugerido = tubo ? tubo[0] : null;
+      const ocupPct = (tubo && tubo[1] > 0) ? Number(((areaTotal / tubo[1]) * 100).toFixed(1)) : null;
+
+      let estadoUi = 'OK';
+      let claseUi = 'ok';
+      let estadoJson = 'OK';
+      const notas = [];
+
+      if (tieneError || sinSolucionAmp || diamSugerido === null) {
+        estadoUi = 'ERROR';
+        claseUi = 'bad';
+        estadoJson = 'ERROR';
+        if (tieneError) notas.push('Uno o más circuitos tienen error de cálculo.');
+        if (sinSolucionAmp) notas.push('Calibre requerido por agrupamiento excede 750 kcmil.');
+        if (diamSugerido === null) notas.push('Área combinada excede la capacidad máxima de conduit (155 mm).');
+      } else {
+        const subdiam = g.diamActual > 0 && diamSugerido > g.diamActual;
+        if (subdiam) {
+          notas.push(`Conduit actual ${g.diamActual} mm < requerido combinado ${diamSugerido} mm`);
+        }
+        if (requiereAjuste) {
+          notas.push(`Ajuste por agrupamiento (Fa ${faAgrup.toFixed(2)}): ${ajustes.join('; ')}`);
+        }
+        if (subdiam) {
+          estadoUi = 'SUBDIMENSIONADO';
+          claseUi = 'bad';
+          estadoJson = 'ADVERTENCIA';
+        } else if (requiereAjuste) {
+          estadoUi = 'REVISAR CALIBRE';
+          claseUi = 'warn';
+          estadoJson = 'ADVERTENCIA';
+        } else {
+          notas.push(g.diamActual > 0
+            ? `Conduit actual ${g.diamActual} mm OK (req. ${diamSugerido} mm)`
+            : 'Cumple agrupamiento y 40% máx. NOM-001-SEDE-2012');
+        }
+      }
+
+      compartidos.push({
+        conduit_id: g.conduit_id,
+        circuitos: circuitosLabels,
+        conductores_portadores: portadoresTotal,
+        conductores: totalCond,
+        fa_agrupamiento: faAgrup,
+        requiere_ajuste_calibre: requiereAjuste,
+        ajustes_calibre: ajustes,
+        area_total_mm2: areaRedondeada,
+        ocupacion_pct: ocupPct,
+        diametro_actual_mm: g.diamActual,
+        diametro_sugerido_mm: diamSugerido,
+        estado_auditoria: estadoJson,
+        estado_ui: estadoUi,
+        clase_ui: claseUi,
+        detalle: notas.join(' · ')
+      });
+    });
+
+    compartidos.sort((a, b) => a.conduit_id - b.conduit_id);
+    return compartidos;
+  }
+
   function procesarDatos() {
     bimRows = [];
+    bimSharedConduits = [];
     if (!bimData || !Array.isArray(bimData.tableros)) return;
     if (typeof window.calcular !== 'function') {
       aviso('Motor de cálculo no disponible.', true);
@@ -182,6 +404,8 @@
         });
       });
     });
+
+    bimSharedConduits = calcularConduitsCompartidos(bimRows);
   }
 
   function validarExportJson(obj) {
@@ -325,6 +549,17 @@
         carga_continua_125: cfg.cont
       },
       resultados: resultadosOut,
+      conduits_compartidos: bimSharedConduits.map((sc) => ({
+        conduit_id: sc.conduit_id,
+        circuitos: sc.circuitos,
+        conductores_portadores: sc.conductores_portadores,
+        fa_agrupamiento: sc.fa_agrupamiento,
+        requiere_ajuste_calibre: sc.requiere_ajuste_calibre,
+        area_total_mm2: sc.area_total_mm2,
+        ocupacion_pct: sc.ocupacion_pct,
+        diametro_sugerido_mm: sc.diametro_sugerido_mm,
+        estado_auditoria: sc.estado_auditoria
+      })),
       tableros: tablerosOut
     };
   }
@@ -507,6 +742,61 @@
               </tbody>
             </table>
           </div>
+        </div>
+      `;
+
+      const sharedAlerts = bimSharedConduits.filter((sc) => sc.clase_ui !== 'ok').length;
+      html += `
+        <div class="card">
+          <div class="top">
+            <div>
+              <b>Auditoría de ocupación combinada por conduit</b>
+              <div class="meta">Tramos compartidos (≥ 2 circuitos): factor de agrupamiento Tabla 310-15(b)(3)(a) y llenado máx. 40 % Cap. 10 (Tablas 4 y 5).</div>
+            </div>
+          </div>
+          ${bimSharedConduits.length ? `
+            <div class="bim-stats">
+              <div class="bim-stat"><span>Conduits compartidos</span><b>${bimSharedConduits.length}</b></div>
+              <div class="bim-stat"><span>Con alertas / ajuste</span><b class="${sharedAlerts ? 'bad' : 'ok'}">${sharedAlerts}</b></div>
+            </div>
+            <div class="tw">
+              <table class="cuadro">
+                <thead>
+                  <tr>
+                    <th>Conduit ID</th>
+                    <th>Circuitos alojados</th>
+                    <th>Portadores / Fa</th>
+                    <th>Ajuste calibre</th>
+                    <th>Área total (mm²)</th>
+                    <th>Diámetro actual</th>
+                    <th>Diámetro sugerido</th>
+                    <th>% Ocupación</th>
+                    <th>Estado</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${bimSharedConduits.map((sc) => `
+                    <tr>
+                      <td><b>${esc(sc.conduit_id)}</b></td>
+                      <td class="l">${esc(sc.circuitos.join(', '))}</td>
+                      <td>${sc.conductores_portadores} cond. · Fa ${fmt(sc.fa_agrupamiento, 2)}</td>
+                      <td class="l">${sc.requiere_ajuste_calibre ? `<span class="badge warn">${esc(sc.ajustes_calibre.join('; '))}</span>` : 'Sin cambio'}</td>
+                      <td>${fmt(sc.area_total_mm2, 2)}</td>
+                      <td>${sc.diametro_actual_mm > 0 ? esc(sc.diametro_actual_mm) + ' mm' : '—'}</td>
+                      <td><b>${sc.diametro_sugerido_mm != null ? esc(sc.diametro_sugerido_mm) + ' mm' : 'Excede'}</b></td>
+                      <td>${sc.ocupacion_pct != null ? fmt(sc.ocupacion_pct, 1) + ' %' : '—'}</td>
+                      <td class="l" title="${esc(sc.detalle)}">
+                        <span class="badge ${sc.clase_ui}">${esc(sc.estado_ui)}</span>
+                        <div class="meta" style="margin-top:2px;font-size:.72rem">${esc(sc.detalle)}</div>
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : `
+            <p class="meta" style="margin:0">No se detectaron conduits compartidos (con 2 o más circuitos) en este archivo.</p>
+          `}
         </div>
       `;
     } else {
