@@ -33,9 +33,18 @@
     aviso._t = setTimeout(() => { e.hidden = true; }, 3400);
   }
 
+  function getCircuitValues(c) {
+    return {
+      voltaje: c.voltaje_v ?? c.voltaje,
+      cargaVa: c.potencia_aparente_va ?? c.carga_va ?? c.carga_conectada_va,
+      longitudM: c.longitud_real_m ?? c.longitud_m ?? c.longitud_trayectoria_m
+    };
+  }
+
   function mapCircuitToParams(c) {
+    const { voltaje, cargaVa, longitudM } = getCircuitValues(c);
     const fases = Math.max(1, Math.min(3, parseInt(c.fases, 10) || 1));
-    const v = Number(c.voltaje_v) || (fases === 1 ? 127 : 220);
+    const v = Number(voltaje) || (fases === 1 ? 127 : 220);
     let sis = '1F-2H';
     let vff = v;
     let vfn = v;
@@ -55,8 +64,8 @@
     }
 
     const fp = Math.min(1, Math.max(0.1, Number(c.factor_potencia) || 0.9));
-    const va = Number(c.carga_conectada_va);
-    const L = Number(c.longitud_trayectoria_m);
+    const va = Number(cargaVa);
+    const L = Number(longitudM);
 
     return {
       sis,
@@ -450,6 +459,7 @@
               <tbody>
                 ${bimRows.map((row) => {
                   const c = row.circuito;
+                  const { voltaje, cargaVa, longitudM } = getCircuitValues(c);
                   const r = row.res;
                   const aud = row.auditoria;
                   const vincBadge = c.vinculado
@@ -478,10 +488,10 @@
                       <td class="l"><b>${esc(row.tablero)}</b></td>
                       <td>${esc(c.clave || c.numero_circuito || '—')}</td>
                       <td class="l">${esc(c.descripcion || '—')}</td>
-                      <td>${c.voltaje_v != null ? esc(c.voltaje_v) + ' V' : '—'}</td>
+                      <td>${voltaje != null ? esc(voltaje) + ' V' : '—'}</td>
                       <td>${c.fases != null ? esc(c.fases) + 'F' : '—'}</td>
-                      <td>${c.carga_conectada_va != null ? fmt(c.carga_conectada_va, 0) : '—'}</td>
-                      <td>${c.longitud_trayectoria_m != null ? fmt(c.longitud_trayectoria_m, 2) : '—'}</td>
+                      <td>${cargaVa != null ? fmt(cargaVa, 0) : '—'}</td>
+                      <td>${longitudM != null ? fmt(longitudM, 2) : '—'}</td>
                       <td>${vincBadge}</td>
                       <td class="l">${calibres}</td>
                       <td>${itmTxt}</td>
