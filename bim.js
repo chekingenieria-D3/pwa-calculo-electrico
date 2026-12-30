@@ -8,9 +8,13 @@
   const fmt = (x, d = 2) => Number(x).toLocaleString('es-MX', { minimumFractionDigits: d, maximumFractionDigits: d });
   const fmtSz = (s) => (/\//.test(s) ? s + ' AWG' : (+s >= 250 ? s + ' kcmil' : s + ' AWG'));
 
+  const VERSION_AUDITORIA = '2.0.0';
+  const HOLGURA_CAJA_M = 0.30;
+
   let bimData = null;      // JSON crudo importado de export_termovolt.json
   let bimRows = [];        // Filas procesadas para vista previa y exportación
   let bimSharedConduits = []; // Auditoría combinada de conduits compartidos (>= 2 circuitos)
+  let bimCuantificacion = null; // Resumen de cuantificación de cable con holguras físicas
   let bimFileName = '';    // Nombre del archivo importado
 
   // NOM-001-SEDE-2012 Cap. 10 Tabla 5 (mm² conductor aislado) y Tabla 4 (área interna conduit mm²)
@@ -54,7 +58,9 @@
     vdMax: 3,     // 2, 3, 5 %
     amb: 35,
     minSz: '12',
-    cont: true
+    cont: true,
+    holguraTablero: 0.90,     // 0.80 - 1.00 m en llegada a tablero
+    tierraCompartida: 'mayor' // 'mayor' (1 sola tierra Art. 250-122) | 'por_circuito'
   };
 
   function aviso(msg, err) {
@@ -191,6 +197,36 @@
     };
   }
 
+  function parseControlGrupo(raw) {
+    const str = Array.isArray(raw) ? raw.join(';') : String(raw == null ? '' : raw);
+    const tokens = str.split(';').map((t) => t.trim()).filter(Boolean);
+    let hilos = 0;
+    const grupos = [];
+    tokens.forEach((tok) => {
+      let suma = 0;
+      if (/:4V$/i.test(tok)) suma = 4;
+      else if (/:E$/i.test(tok)) suma = 2;
+      else if (/:S$/i.test(tok)) suma = 1;
+      if (suma > 0) {
+        hilos += suma;
+        grupos.push(tok);
+      }
+    });
+    return { hilos, grupos };
+  }
+
+  function calcularHolguraCircuito(c, esAlimentador) {
+    const rawCajas = c.numero_cajas ?? c.cajas ?? c.chalupas ?? c.cantidad_cajas ?? c.num_cajas ?? c.D3_Num_Cajas ?? 0;
+    const numCajas = Array.isArray(rawCajas) ? rawCajas.length : Math.max(0, parseInt(rawCajas, 10) || 0);
+    const llegadasTablero = c.llegadas_tablero != null
+      ? Math.max(0, parseInt(c.llegadas_tablero, 10) || 0)
+      : (esAlimentador ? 2 : 1);
+    const holguraCajasM = Number((numCajas * HOLGURA_CAJA_M).toFixed(2));
+    const holguraTableroM = Number((llegadasTablero * cfg.holguraTablero).toFixed(2));
+    const holguraTotalM = Number((holguraCajasM + holguraTableroM).toFixed(2));
+    return { numCajas, llegadasTablero, holguraCajasM, holguraTableroM, holguraTotalM };
+  }
+
   function contarConductoresCircuito(row) {
     const r = row && row.res;
     if (!r || r.error) return null;
@@ -198,12 +234,14 @@
     const nFas = (r.S && r.S.fases ? r.S.fases : 1) * nPar;
     const nNeu = (r.neu ? 1 : 0) * nPar;
     const nG = nPar;
+    const nCtrl = row.hilosControl || 0;
     return {
       nFas,
       nNeu,
       nG,
+      nCtrl,
       portadores: nFas + nNeu,
-      conductores: nFas + nNeu + nG
+      conductores: nFas + nNeu + nG + nCtrl
     };
   }
 
@@ -266,6 +304,7 @@
       if (g.rows.length < 2) return;
 
       let portadoresTotal = 0;
+      let hilosControlTotal = 0;
       let totalCond = 0;
       let tieneError = false;
       const circuitosLabels = [];
@@ -279,8 +318,9 @@
         if (!cnt) {
           tieneError = true;
         } else {
+          // Tabla 310-15(b)(3)(a): solo portadores de corriente (fases + neutros); excluye tierra y regresos/viajeros
           portadoresTotal += cnt.portadores;
-          totalCond += cnt.conductores;
+          hilosControlTotal += cnt.nCtrl;
         }
       });
 
@@ -289,6 +329,15 @@
       let requiereAjuste = false;
       let sinSolucionAmp = false;
       const ajustes = [];
+      let maxGSize = null;
+      let maxGIdx = -1;
+      let sumGArea = 0;
+      let sumNG = 0;
+      const conteoPorCalibre = new Map();
+      const sumarCable = (cal, qty) => {
+        if (!cal || qty <= 0) return;
+        conteoPorCalibre.set(cal, (conteoPorCalibre.get(cal) || 0) + qty);
+      };
 
       g.rows.forEach((row, idx) => {
         const cnt = conteos[idx];
@@ -308,11 +357,50 @@
         const sNeuFinal = r.neu
           ? (ev.aumentado && (IDX_SZ[ev.sFinal] || 0) > (IDX_SZ[r.neu.size] || 0) ? ev.sFinal : r.neu.size)
           : null;
+        if ((IDX_SZ[ev.sFinal] || 0) > (IDX_SZ[row.calibreEfectivoF] || -1)) {
+          row.calibreEfectivoF = ev.sFinal;
+        }
+        if (sNeuFinal && (IDX_SZ[sNeuFinal] || 0) > (IDX_SZ[row.calibreEfectivoN] || -1)) {
+          row.calibreEfectivoN = sNeuFinal;
+        }
+
         const aF = TABLA5_AREA[ev.sFinal] || 0;
         const aN = sNeuFinal ? (TABLA5_AREA[sNeuFinal] || 0) : 0;
-        const aG = TABLA5_AREA[r.gSize] || 0;
-        areaTotal += cnt.nFas * aF + cnt.nNeu * aN + cnt.nG * aG;
+        const aCtrl = TABLA5_AREA[ev.sFinal] || 0;
+        areaTotal += cnt.nFas * aF + cnt.nNeu * aN + cnt.nCtrl * aCtrl;
+
+        sumarCable(ev.sFinal, cnt.nFas + cnt.nCtrl);
+        if (sNeuFinal) sumarCable(sNeuFinal, cnt.nNeu);
+
+        const gIdx = IDX_SZ[r.gSize] != null ? IDX_SZ[r.gSize] : -1;
+        if (gIdx > maxGIdx) {
+          maxGIdx = gIdx;
+          maxGSize = r.gSize;
+        }
+        sumGArea += cnt.nG * (TABLA5_AREA[r.gSize] || 0);
+        sumNG += cnt.nG;
+        if (cfg.tierraCompartida !== 'mayor') {
+          sumarCable(r.gSize, cnt.nG);
+        }
       });
+
+      let nGTierra = 0;
+      if (cfg.tierraCompartida === 'mayor') {
+        if (maxGSize) {
+          areaTotal += TABLA5_AREA[maxGSize] || 0;
+          nGTierra = 1;
+          sumarCable(maxGSize, 1);
+        }
+      } else {
+        areaTotal += sumGArea;
+        nGTierra = sumNG;
+      }
+      totalCond = portadoresTotal + nGTierra + hilosControlTotal;
+
+      const resumenCables = Array.from(conteoPorCalibre.entries())
+        .sort((a, b) => (TABLA5_AREA[b[0]] || 0) - (TABLA5_AREA[a[0]] || 0) || (IDX_SZ[b[0]] ?? -1) - (IDX_SZ[a[0]] ?? -1))
+        .map(([cal, qty]) => `${qty}#${cal}`)
+        .join(' + ');
 
       const areaRedondeada = Number(areaTotal.toFixed(2));
       const areaReq = areaTotal / 0.40; // Tabla 4 al 40% de llenado máximo para >2 conductores
@@ -328,7 +416,7 @@
       if (tieneError || sinSolucionAmp || diamSugerido === null) {
         estadoUi = 'ERROR';
         claseUi = 'bad';
-        estadoJson = 'ERROR';
+        estadoJson = 'ALERTA';
         if (tieneError) notas.push('Uno o más circuitos tienen error de cálculo.');
         if (sinSolucionAmp) notas.push('Calibre requerido por agrupamiento excede 750 kcmil.');
         if (diamSugerido === null) notas.push('Área combinada excede la capacidad máxima de conduit (155 mm).');
@@ -340,14 +428,17 @@
         if (requiereAjuste) {
           notas.push(`Ajuste por agrupamiento (Fa ${faAgrup.toFixed(2)}): ${ajustes.join('; ')}`);
         }
+        if (hilosControlTotal > 0) {
+          notas.push(`Control/regresos: +${hilosControlTotal} hilo(s) en área`);
+        }
         if (subdiam) {
           estadoUi = 'SUBDIMENSIONADO';
           claseUi = 'bad';
-          estadoJson = 'ADVERTENCIA';
+          estadoJson = 'ALERTA';
         } else if (requiereAjuste) {
           estadoUi = 'REVISAR CALIBRE';
           claseUi = 'warn';
-          estadoJson = 'ADVERTENCIA';
+          estadoJson = 'ALERTA';
         } else {
           notas.push(g.diamActual > 0
             ? `Conduit actual ${g.diamActual} mm OK (req. ${diamSugerido} mm)`
@@ -359,7 +450,10 @@
         conduit_id: g.conduit_id,
         circuitos: circuitosLabels,
         conductores_portadores: portadoresTotal,
+        hilos_control: hilosControlTotal,
         conductores: totalCond,
+        tierra_conductores: nGTierra,
+        tierra_calibre: maxGSize,
         fa_agrupamiento: faAgrup,
         requiere_ajuste_calibre: requiereAjuste,
         ajustes_calibre: ajustes,
@@ -367,6 +461,7 @@
         ocupacion_pct: ocupPct,
         diametro_actual_mm: g.diamActual,
         diametro_sugerido_mm: diamSugerido,
+        resumen_cables: resumenCables,
         estado_auditoria: estadoJson,
         estado_ui: estadoUi,
         clase_ui: claseUi,
@@ -378,34 +473,169 @@
     return compartidos;
   }
 
+  function calcularCuantificacionCable(rows, sharedConduits) {
+    const porCalibre = new Map();
+    const agregar = (calibre, rol, metros) => {
+      if (!calibre || !Number.isFinite(metros) || metros <= 0) return;
+      if (!porCalibre.has(calibre)) {
+        porCalibre.set(calibre, {
+          calibre,
+          calibre_texto: fmtSz(calibre),
+          material: cfg.matF,
+          fase_m: 0,
+          neutro_m: 0,
+          tierra_m: 0,
+          control_m: 0,
+          total_m: 0
+        });
+      }
+      const acc = porCalibre.get(calibre);
+      acc[rol] = Number((acc[rol] + metros).toFixed(2));
+      acc.total_m = Number((acc.fase_m + acc.neutro_m + acc.tierra_m + acc.control_m).toFixed(2));
+    };
+
+    // Identificar circuitos cuya tierra queda cubierta por un conduit compartido cuando regla = 'mayor'
+    const omitirTierraRow = new Set();
+    if (cfg.tierraCompartida === 'mayor' && sharedConduits.length) {
+      const rowByLabel = new Map();
+      rows.forEach((row) => {
+        const c = row.circuito;
+        const lbl = c.clave || c.numero_circuito || String(c.circuito_id || '—');
+        if (!rowByLabel.has(lbl)) rowByLabel.set(lbl, row);
+      });
+      sharedConduits.forEach((sc) => {
+        let ganador = null;
+        let maxIdx = -1;
+        sc.circuitos.forEach((lbl) => {
+          const row = rowByLabel.get(lbl);
+          if (!row || !row.res || row.res.error) return;
+          const idx = IDX_SZ[row.res.gSize] != null ? IDX_SZ[row.res.gSize] : -1;
+          if (idx > maxIdx) {
+            maxIdx = idx;
+            ganador = row;
+          }
+        });
+        sc.circuitos.forEach((lbl) => {
+          const row = rowByLabel.get(lbl);
+          if (row && ganador && row !== ganador) omitirTierraRow.add(row);
+        });
+      });
+    }
+
+    let totalLongitudBaseM = 0;
+    let totalHolgurasM = 0;
+    let totalCableM = 0;
+
+    rows.forEach((row) => {
+      const cnt = contarConductoresCircuito(row);
+      if (!cnt) return;
+      const r = row.res;
+      const longBase = Math.max(0, Number(getCircuitValues(row.circuito).longitudM) || 0);
+      const longCuant = Number((longBase + row.holgura.holguraTotalM).toFixed(2));
+      row.longitudCuantificadaM = longCuant;
+
+      totalLongitudBaseM += longBase;
+      totalHolgurasM += row.holgura.holguraTotalM;
+
+      const sF = row.calibreEfectivoF || r.sF;
+      const sN = row.calibreEfectivoN || (r.neu ? r.neu.size : null);
+      const mF = cnt.nFas * longCuant;
+      const mN = cnt.nNeu * longCuant;
+      const mCtrl = cnt.nCtrl * longCuant;
+      const mG = omitirTierraRow.has(row) ? 0 : (cfg.tierraCompartida === 'mayor' && (row.circuito.conduits_ids || []).length > 1 ? longCuant : cnt.nG * longCuant);
+
+      row.cuantificacion = {
+        longitud_base_m: Number(longBase.toFixed(2)),
+        holgura_m: row.holgura.holguraTotalM,
+        longitud_cuantificada_m: longCuant,
+        metros_fase: Number(mF.toFixed(2)),
+        metros_neutro: Number(mN.toFixed(2)),
+        metros_tierra: Number(mG.toFixed(2)),
+        metros_control: Number(mCtrl.toFixed(2))
+      };
+
+      agregar(sF, 'fase_m', mF);
+      if (sN) agregar(sN, 'neutro_m', mN);
+      agregar(r.gSize, 'tierra_m', mG);
+      if (mCtrl > 0) agregar(sF, 'control_m', mCtrl);
+    });
+
+    const resumenPorCalibre = Array.from(porCalibre.values()).sort((a, b) => (IDX_SZ[a.calibre] ?? 99) - (IDX_SZ[b.calibre] ?? 99));
+    totalCableM = resumenPorCalibre.reduce((s, x) => s + x.total_m, 0);
+
+    return {
+      regla_tierra: cfg.tierraCompartida,
+      holgura_caja_m: HOLGURA_CAJA_M,
+      holgura_tablero_m: cfg.holguraTablero,
+      sin_desperdicio: true,
+      longitud_base_total_m: Number(totalLongitudBaseM.toFixed(2)),
+      holguras_total_m: Number(totalHolgurasM.toFixed(2)),
+      metros_cable_total: Number(totalCableM.toFixed(2)),
+      por_calibre: resumenPorCalibre
+    };
+  }
+
   function procesarDatos() {
     bimRows = [];
     bimSharedConduits = [];
+    bimCuantificacion = null;
     if (!bimData || !Array.isArray(bimData.tableros)) return;
     if (typeof window.calcular !== 'function') {
       aviso('Motor de cálculo no disponible.', true);
       return;
     }
 
+    const agregarFila = (c, tabId, tabNombre, esAlim) => {
+      const esAlimentador = Boolean(esAlim || c.tipo === 'alimentador' || c.es_alimentador);
+      const p = mapCircuitToParams(c);
+      const r = window.calcular(p);
+      const aud = evaluarAuditoria(c, r);
+      const ctrl = parseControlGrupo(c.D3_Control_Grupo ?? c.d3_control_grupo);
+      const holgura = calcularHolguraCircuito(c, esAlimentador);
+      const sF = (r && !r.error) ? r.sF : null;
+      const sN = (r && !r.error && r.neu) ? r.neu.size : null;
+
+      bimRows.push({
+        tablero_id: tabId,
+        tablero: tabNombre,
+        tipo: esAlimentador ? 'alimentador' : 'ramal',
+        esAlimentador,
+        circuito: c,
+        params: p,
+        res: r,
+        auditoria: aud,
+        hilosControl: ctrl.hilos,
+        gruposControl: ctrl.grupos,
+        holgura,
+        calibreEfectivoF: sF,
+        calibreEfectivoN: sN,
+        longitudCuantificadaM: 0,
+        cuantificacion: null
+      });
+    };
+
     bimData.tableros.forEach((tab) => {
       const tabNombre = tab.nombre || String(tab.tablero_id || 'Tablero');
+      if (tab.alimentador && typeof tab.alimentador === 'object') {
+        agregarFila(tab.alimentador, tab.tablero_id, tabNombre, true);
+      }
       const circuitos = Array.isArray(tab.circuitos) ? tab.circuitos : [];
       circuitos.forEach((c) => {
-        const p = mapCircuitToParams(c);
-        const r = window.calcular(p);
-        const aud = evaluarAuditoria(c, r);
-        bimRows.push({
-          tablero_id: tab.tablero_id,
-          tablero: tabNombre,
-          circuito: c,
-          params: p,
-          res: r,
-          auditoria: aud
-        });
+        agregarFila(c, tab.tablero_id, tabNombre, false);
       });
     });
 
+    if (Array.isArray(bimData.alimentadores)) {
+      bimData.alimentadores.forEach((alim) => {
+        const origen = alim.tablero_origen || alim.tablero || 'Tablero General';
+        const destino = alim.tablero_destino || alim.subtablero || '';
+        const tabNombre = destino ? `${origen} → ${destino}` : origen;
+        agregarFila(alim, alim.tablero_id ?? alim.tablero_origen_id ?? null, tabNombre, true);
+      });
+    }
+
     bimSharedConduits = calcularConduitsCompartidos(bimRows);
+    bimCuantificacion = calcularCuantificacionCable(bimRows, bimSharedConduits);
   }
 
   function validarExportJson(obj) {
@@ -455,89 +685,106 @@
 
     const resultadosOut = [];
 
+    const mapItemOut = (c, tabId, tabNombre) => {
+      const row = rowMap.get(c);
+      const r = row ? row.res : null;
+      const aud = row ? row.auditoria : { estado: 'ERROR', detalle: 'No procesado' };
+      const estadoJson = mapEstadoAuditoriaJson(aud.estado);
+      const msgError = estadoJson === 'OK' ? '' : (aud.detalle || '');
+      const baseFields = {
+        tablero_id: tabId ?? null,
+        tablero: tabNombre || '',
+        tipo: row ? row.tipo : (c.tipo === 'alimentador' || c.es_alimentador ? 'alimentador' : 'ramal'),
+        circuito_id: c.circuito_id ?? null,
+        clave: c.clave || '',
+        numero_circuito: c.numero_circuito || '',
+        descripcion: c.descripcion || '',
+        conduits_ids: Array.isArray(c.conduits_ids) ? c.conduits_ids : [],
+        diametro_actual_mm: c.diametro_actual_mm ?? null,
+        hilos_control: row ? row.hilosControl : 0,
+        holgura_m: row ? row.holgura.holguraTotalM : 0,
+        longitud_cuantificada_m: row ? row.longitudCuantificadaM : 0,
+        vinculado: Boolean(c.vinculado)
+      };
+
+      let item;
+      if (!r || r.error) {
+        item = {
+          ...baseFields,
+          calculado: false,
+          calibre_fase: null,
+          calibre_neutro: null,
+          calibre_tierra: null,
+          conductores_por_fase: null,
+          material: cfg.matF,
+          interruptor_amp: null,
+          polos: null,
+          caida_tension_pct: null,
+          conduit_diametro_sugerido_mm: null,
+          ocupacion_conduit_pct: null,
+          corriente_nominal_a: null,
+          corriente_diseno_a: null,
+          estado_auditoria: estadoJson,
+          mensaje_error: msgError,
+          advertencias: []
+        };
+      } else {
+        const pref = r.nPar > 1 ? `${r.nPar}× ` : '';
+        const sFOut = row && row.calibreEfectivoF ? row.calibreEfectivoF : r.sF;
+        const sNOut = row && row.calibreEfectivoN ? row.calibreEfectivoN : (r.neu ? r.neu.size : null);
+        item = {
+          ...baseFields,
+          calculado: true,
+          calibre_fase: pref + fmtSz(sFOut),
+          calibre_neutro: sNOut ? (pref + fmtSz(sNOut)) : null,
+          calibre_tierra: fmtSz(r.gSize),
+          conductores_por_fase: r.nPar,
+          material: cfg.matF,
+          interruptor_amp: r.itm,
+          polos: r.polos,
+          caida_tension_pct: Number(r.fin.e.toFixed(2)),
+          conduit_diametro_sugerido_mm: r.tubo[0],
+          ocupacion_conduit_pct: Number(r.ocup.toFixed(1)),
+          corriente_nominal_a: Number(r.I.toFixed(2)),
+          corriente_diseno_a: Number(r.Idis.toFixed(2)),
+          estado_auditoria: estadoJson,
+          mensaje_error: msgError,
+          advertencias: r.warns || []
+        };
+      }
+
+      resultadosOut.push(item);
+      return item;
+    };
+
     const tablerosOut = (bimData.tableros || []).map((tab) => {
-      const circuitosOut = (tab.circuitos || []).map((c) => {
-        const row = rowMap.get(c);
-        const r = row ? row.res : null;
-        const aud = row ? row.auditoria : { estado: 'ERROR', detalle: 'No procesado' };
-        const estadoJson = mapEstadoAuditoriaJson(aud.estado);
-        const msgError = estadoJson === 'OK' ? '' : (aud.detalle || '');
-
-        let item;
-        if (!r || r.error) {
-          item = {
-            tablero_id: tab.tablero_id ?? null,
-            tablero: tab.nombre || '',
-            circuito_id: c.circuito_id ?? null,
-            clave: c.clave || '',
-            numero_circuito: c.numero_circuito || '',
-            descripcion: c.descripcion || '',
-            conduits_ids: Array.isArray(c.conduits_ids) ? c.conduits_ids : [],
-            diametro_actual_mm: c.diametro_actual_mm ?? null,
-            vinculado: Boolean(c.vinculado),
-            calculado: false,
-            calibre_fase: null,
-            calibre_neutro: null,
-            calibre_tierra: null,
-            conductores_por_fase: null,
-            material: cfg.matF,
-            interruptor_amp: null,
-            polos: null,
-            caida_tension_pct: null,
-            conduit_diametro_sugerido_mm: null,
-            ocupacion_conduit_pct: null,
-            corriente_nominal_a: null,
-            corriente_diseno_a: null,
-            estado_auditoria: estadoJson,
-            mensaje_error: msgError,
-            advertencias: []
-          };
-        } else {
-          const pref = r.nPar > 1 ? `${r.nPar}× ` : '';
-          item = {
-            tablero_id: tab.tablero_id ?? null,
-            tablero: tab.nombre || '',
-            circuito_id: c.circuito_id ?? null,
-            clave: c.clave || '',
-            numero_circuito: c.numero_circuito || '',
-            descripcion: c.descripcion || '',
-            conduits_ids: Array.isArray(c.conduits_ids) ? c.conduits_ids : [],
-            diametro_actual_mm: c.diametro_actual_mm ?? null,
-            vinculado: Boolean(c.vinculado),
-            calculado: true,
-            calibre_fase: pref + fmtSz(r.sF),
-            calibre_neutro: r.neu ? (pref + fmtSz(r.neu.size)) : null,
-            calibre_tierra: fmtSz(r.gSize),
-            conductores_por_fase: r.nPar,
-            material: cfg.matF,
-            interruptor_amp: r.itm,
-            polos: r.polos,
-            caida_tension_pct: Number(r.fin.e.toFixed(2)),
-            conduit_diametro_sugerido_mm: r.tubo[0],
-            ocupacion_conduit_pct: Number(r.ocup.toFixed(1)),
-            corriente_nominal_a: Number(r.I.toFixed(2)),
-            corriente_diseno_a: Number(r.Idis.toFixed(2)),
-            estado_auditoria: estadoJson,
-            mensaje_error: msgError,
-            advertencias: r.warns || []
-          };
-        }
-
-        resultadosOut.push(item);
-        return item;
-      });
-
-      return {
+      const circuitosOut = (tab.circuitos || []).map((c) => mapItemOut(c, tab.tablero_id, tab.nombre));
+      const out = {
         tablero_id: tab.tablero_id ?? null,
         nombre: tab.nombre || '',
         circuitos: circuitosOut
       };
+      if (tab.alimentador && typeof tab.alimentador === 'object') {
+        out.alimentador = mapItemOut(tab.alimentador, tab.tablero_id, tab.nombre);
+      }
+      return out;
     });
 
+    const alimentadoresOut = Array.isArray(bimData.alimentadores)
+      ? bimData.alimentadores.map((alim) => {
+        const origen = alim.tablero_origen || alim.tablero || 'Tablero General';
+        const destino = alim.tablero_destino || alim.subtablero || '';
+        const tabNombre = destino ? `${origen} → ${destino}` : origen;
+        return mapItemOut(alim, alim.tablero_id ?? alim.tablero_origen_id ?? null, tabNombre);
+      })
+      : [];
+
     return {
-      proyecto: bimData.proyecto || '',
-      fecha_exportacion: bimData.fecha_exportacion || null,
+      version_auditoria: VERSION_AUDITORIA,
+      fecha_exportacion: new Date().toISOString(),
+      fecha_exportacion_revit: bimData.fecha_exportacion || null,
       fecha_calculo: new Date().toISOString(),
+      proyecto: bimData.proyecto || '',
       norma: 'NOM-001-SEDE-2012',
       parametros_defecto: {
         material: cfg.matF,
@@ -546,20 +793,28 @@
         caida_max_pct: cfg.vdMax,
         temperatura_ambiente_c: cfg.amb,
         calibre_minimo: cfg.minSz,
-        carga_continua_125: cfg.cont
+        carga_continua_125: cfg.cont,
+        holgura_caja_m: HOLGURA_CAJA_M,
+        holgura_tablero_m: cfg.holguraTablero,
+        regla_tierra_compartida: cfg.tierraCompartida
       },
       resultados: resultadosOut,
       conduits_compartidos: bimSharedConduits.map((sc) => ({
         conduit_id: sc.conduit_id,
         circuitos: sc.circuitos,
         conductores_portadores: sc.conductores_portadores,
+        hilos_control: sc.hilos_control,
         fa_agrupamiento: sc.fa_agrupamiento,
-        requiere_ajuste_calibre: sc.requiere_ajuste_calibre,
         area_total_mm2: sc.area_total_mm2,
-        ocupacion_pct: sc.ocupacion_pct,
+        diametro_actual_mm: sc.diametro_actual_mm,
         diametro_sugerido_mm: sc.diametro_sugerido_mm,
-        estado_auditoria: sc.estado_auditoria
+        resumen_cables: sc.resumen_cables,
+        estado_auditoria: sc.estado_auditoria,
+        requiere_ajuste_calibre: sc.requiere_ajuste_calibre,
+        ocupacion_pct: sc.ocupacion_pct
       })),
+      cuantificacion_cable: bimCuantificacion,
+      alimentadores: alimentadoresOut,
       tableros: tablerosOut
     };
   }
@@ -645,6 +900,15 @@
               <label><span>Calibre mínimo</span>
                 <select id="bimMinSz">
                   ${['14', '12', '10', '8', '6'].map((s) => `<option value="${s}" ${cfg.minSz === s ? 'selected' : ''}>${s} AWG</option>`).join('')}
+                </select>
+              </label>
+              <label><span>Holgura tablero (m)</span>
+                <input id="bimHolgTab" type="number" min="0.80" max="1.00" step="0.05" value="${cfg.holguraTablero}">
+              </label>
+              <label><span>Tierra en troncales (#18)</span>
+                <select id="bimTierraComp">
+                  <option value="mayor" ${cfg.tierraCompartida === 'mayor' ? 'selected' : ''}>1 sola del mayor calibre (Art. 250-122)</option>
+                  <option value="por_circuito" ${cfg.tierraCompartida === 'por_circuito' ? 'selected' : ''}>1 por circuito</option>
                 </select>
               </label>
               <label class="chk full">
@@ -766,6 +1030,7 @@
                     <th>Conduit ID</th>
                     <th>Circuitos alojados</th>
                     <th>Portadores / Fa</th>
+                    <th>Hilos control</th>
                     <th>Ajuste calibre</th>
                     <th>Área total (mm²)</th>
                     <th>Diámetro actual</th>
@@ -780,6 +1045,7 @@
                       <td><b>${esc(sc.conduit_id)}</b></td>
                       <td class="l">${esc(sc.circuitos.join(', '))}</td>
                       <td>${sc.conductores_portadores} cond. · Fa ${fmt(sc.fa_agrupamiento, 2)}</td>
+                      <td>${sc.hilos_control}</td>
                       <td class="l">${sc.requiere_ajuste_calibre ? `<span class="badge warn">${esc(sc.ajustes_calibre.join('; '))}</span>` : 'Sin cambio'}</td>
                       <td>${fmt(sc.area_total_mm2, 2)}</td>
                       <td>${sc.diametro_actual_mm > 0 ? esc(sc.diametro_actual_mm) + ' mm' : '—'}</td>
@@ -799,6 +1065,55 @@
           `}
         </div>
       `;
+
+      const q = bimCuantificacion;
+      if (q) {
+        html += `
+          <div class="card">
+            <div class="top">
+              <div>
+                <b>Cuantificación de cable (NOM-001-SEDE-2012)</b>
+                <div class="meta">Incluye holguras físicas (+${fmt(q.holgura_caja_m, 2)} m/caja y +${fmt(q.holgura_tablero_m, 2)} m llegada a tablero) sin porcentaje de desperdicio (se considera en PUs de Opus 2010). Regla tierra: ${q.regla_tierra === 'mayor' ? '1 sola del mayor calibre (Art. 250-122)' : '1 por circuito'}.</div>
+              </div>
+            </div>
+            <div class="bim-stats">
+              <div class="bim-stat"><span>Longitud base</span><b>${fmt(q.longitud_base_total_m, 2)} m</b></div>
+              <div class="bim-stat"><span>Holguras físicas</span><b>+${fmt(q.holguras_total_m, 2)} m</b></div>
+              <div class="bim-stat"><span>Total cable</span><b>${fmt(q.metros_cable_total, 2)} m</b></div>
+            </div>
+            ${q.por_calibre.length ? `
+              <div class="tw">
+                <table class="cuadro">
+                  <thead>
+                    <tr>
+                      <th>Calibre</th>
+                      <th>Material</th>
+                      <th>Fase (m)</th>
+                      <th>Neutro (m)</th>
+                      <th>Tierra (m)</th>
+                      <th>Control/Regresos (m)</th>
+                      <th>Total (m)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${q.por_calibre.map((item) => `
+                      <tr>
+                        <td><b>${esc(item.calibre_texto)}</b></td>
+                        <td>${esc(item.material)}</td>
+                        <td>${fmt(item.fase_m, 2)}</td>
+                        <td>${fmt(item.neutro_m, 2)}</td>
+                        <td>${fmt(item.tierra_m, 2)}</td>
+                        <td>${fmt(item.control_m, 2)}</td>
+                        <td><b>${fmt(item.total_m, 2)}</b></td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            ` : `<p class="meta" style="margin:0">Sin conductores cuantificados.</p>`}
+          </div>
+        `;
+      }
     } else {
       html += `
         <div class="card">
@@ -838,6 +1153,11 @@
       else if (el.id === 'bimVd') cfg.vdMax = parseFloat(el.value);
       else if (el.id === 'bimAmb') cfg.amb = parseInt(el.value, 10) || 35;
       else if (el.id === 'bimMinSz') cfg.minSz = el.value;
+      else if (el.id === 'bimHolgTab') {
+        const val = parseFloat(el.value);
+        cfg.holguraTablero = Number.isFinite(val) ? Math.min(1.00, Math.max(0.80, val)) : 0.90;
+      }
+      else if (el.id === 'bimTierraComp') cfg.tierraCompartida = el.value === 'por_circuito' ? 'por_circuito' : 'mayor';
       else if (el.id === 'bimCont') cfg.cont = el.checked;
       else return;
 
